@@ -6,6 +6,8 @@
 #
 # Usage: runtime_host/spike/run_spike.sh [env=sg_tampines_osm] [autopilots="px4 ardupilot"] [duration_s=120]
 #   CASES="px4_c4 ardupilot_c0"  run only these cases (default: all)
+#   CONFIG=build/omega/<id>/<id>.yaml  fly a translated omega (runtime_host/omega/translate.py, path from the
+#                                 repo root); results get an _omega suffix
 #   GUI=1                         show the Isaac window on $DISPLAY (run `xhost +local:` first); not gate numbers
 set -euo pipefail
 HERE="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
@@ -17,6 +19,11 @@ IMAGE=nvcr.io/nvidia/isaac-sim:6.0.1
 OUT="$ROOT/build/spike"
 COMPOSE=(docker compose -f "$HERE/compose.yml")
 GUI_ARG=""
+export INTEROP_CAM=cam0_front SUFFIX=""
+if [ -n "${CONFIG:-}" ]; then
+  SUFFIX=_omega
+  INTEROP_CAM="$(cd "$ROOT" && python3 -c "import sys,yaml;print(next(iter(yaml.safe_load(open(sys.argv[1]))['rig']['cameras'])))" "$CONFIG")"
+fi
 if [ "${GUI:-0}" = 1 ]; then COMPOSE+=(-f "$HERE/compose.gui.yml"); GUI_ARG="--gui"; fi
 
 # The Isaac image runs as uid 1234; it writes build/ (environments, reports) and installs pymavlink.
@@ -52,10 +59,11 @@ fi
 run_case() {   # autopilot cams
   local ap="$1" cams="$2" tag="${1}_c${2}" ros=""
   if [ -n "${CASES:-}" ] && [[ " $CASES " != *" $tag "* ]]; then return 0; fi
+  tag="$tag$SUFFIX"
   [ "$cams" -gt 0 ] && ros="--ros2"
   echo "== case $tag"
   rm -f "$OUT/isaac_ready"
-  export SPIKE_ARGS="--env $ENV_NAME --autopilot $ap --cams $cams --duration-s $DURATION $ros $GUI_ARG"
+  export SPIKE_ARGS="--env $ENV_NAME --autopilot $ap --cams $cams --duration-s $DURATION $ros $GUI_ARG ${CONFIG:+--config $CONFIG}"
   "${COMPOSE[@]}" --profile "$ap" up -d
   local url
   if [ "$ap" = px4 ]; then url=udpin:0.0.0.0:14540; else url=tcp:192.168.250.20:5760; fi
@@ -65,7 +73,7 @@ run_case() {   # autopilot cams
     sleep 5
   done
   "${COMPOSE[@]}" exec -T isaac-sim /isaac-sim/python.sh runtime_host/spike/commander.py \
-      --autopilot "$ap" --url "$url" > "$OUT/commander_$tag.log" 2>&1 &
+      --autopilot "$ap" --url "$url" ${CONFIG:+--config "$CONFIG"} > "$OUT/commander_$tag.log" 2>&1 &
   local cmd_pid=$!
   if [ -n "$ros" ]; then "${COMPOSE[@]}" --profile ros run --rm ros-listener > /dev/null 2>&1 || true; fi
   "${COMPOSE[@]}" wait isaac-sim || true

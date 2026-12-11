@@ -87,6 +87,8 @@ services:
     environment:
       ROS_DOMAIN_ID: "1"
       RMW_IMPLEMENTATION: rmw_fastrtps_cpp
+      INTEROP_CAM: ${INTEROP_CAM:-cam0_front}
+      SUFFIX: ${SUFFIX:-}
     volumes:
       - ./interop_check.sh:/interop_check.sh:ro
       - ../../build/spike:/out

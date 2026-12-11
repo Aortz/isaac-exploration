@@ -16,6 +16,37 @@ def body_to_camera(yaw_deg: float, pitch_deg: float) -> np.ndarray:
     return R.from_euler("z", yaw_deg, degrees=True).as_matrix() @ body_to_camera_cv(pitch_deg)
 
 
+class ImuSampler:
+    """A noisy IMU (FLU) sampled from the true body motion every few physics steps; one row per sample.
+
+    The gyro comes from attitude differences, because PhysX's own body rate is biased by a few mrad/s, and both
+    channels average over the sample period. cfg: continuous-time densities, bias random walks, turn-on sigmas.
+    """
+
+    def __init__(self, cfg: dict, physics_hz: float):
+        self.every = max(1, round(physics_hz / cfg["rate_hz"]))
+        self.dt = self.every / physics_hz
+        self.rng = np.random.default_rng(cfg["seed"])
+        self.density = np.repeat([cfg["gyro_noise_density"], cfg["accel_noise_density"]], 3)
+        self.walk = np.repeat([cfg["gyro_random_walk"], cfg["accel_random_walk"]], 3)
+        self.bias = self.rng.normal(size=6) * np.repeat([cfg["gyro_turn_on_sigma"], cfg["accel_turn_on_sigma"]], 3)
+        self.prev = None
+
+    def step(self, n: int, q_xyzw, v_world) -> np.ndarray | None:
+        """Call after physics step n; returns [gyro rad/s, accel m/s^2] on sample steps."""
+        if n % self.every:
+            return None
+        rot, v, prev = R.from_quat(q_xyzw), np.array(v_world, float), self.prev
+        self.prev = rot, v
+        if prev is None:
+            return None
+        turn = (prev[0].inv() * rot).as_rotvec()
+        mid = prev[0] * R.from_rotvec(turn / 2)
+        clean = np.r_[turn / self.dt, mid.inv().apply((v - prev[1]) / self.dt + [0.0, 0.0, 9.81])]
+        self.bias += self.walk * np.sqrt(self.dt) * self.rng.normal(size=6)
+        return clean + self.bias + self.density / np.sqrt(self.dt) * self.rng.normal(size=6)
+
+
 class RosOut:
     """Thin rclpy publisher set; every message is stamped with sim time."""
 

@@ -9,6 +9,9 @@ app.update() is one camera period of physics (physics_hz / camera_hz steps) and 
 
 Nobody flies the drone from in here: commander.py (or the dashboard, later) arms and takes off over MAVLink.
 
+--config may also be a translated omega (runtime_host/omega/translate.py): its `start`, pinhole rig and `imu` are
+then used in place of the fisheye rig and Pegasus' IMU, and the report counts the mission's points reached.
+
 Run (inside the Isaac container; run_spike.sh does this):
   /isaac-sim/python.sh runtime_host/spike/live_loop.py --env sg_tampines_osm --autopilot px4 --duration-s 90 --ros2
 Writes <out>/spike_<env>_<autopilot>_c<cams>.json
@@ -69,9 +72,10 @@ from scipy.spatial.transform import Rotation as R  # noqa: E402
 
 from flight.f1_trajectory import CV_TO_USD  # noqa: E402
 from flight.pegasus_models import PhysXStateMixin, lockstep_px4_backend  # noqa: E402
-from flight.rig_common import RosOut, body_to_camera  # noqa: E402
+from flight.rig_common import ImuSampler, RosOut, body_to_camera  # noqa: E402
 from pipeline.common import environments as envs  # noqa: E402
 from pipeline.common.config import load_config  # noqa: E402
+from runtime_host.omega.route import Goals  # noqa: E402
 
 VEHICLE = "/World/quadrotor"
 RIG = f"{VEHICLE}/body/rig"          # under the rigid body, so the cameras fly with it
@@ -176,19 +180,26 @@ def main() -> None:
         mcfg.backends = [ardupilot_backend(imu_hz)]
     imu_sensor = IMU({"update_rate": imu_hz})
     mcfg.sensors = [Barometer(), imu_sensor, Magnetometer(), GPS()]
-    xy = [float(v) for v in args.spawn.split(",")] if args.spawn else default_spawn(cfg, args.env)
+    start = cfg.get("start", {})
+    xy = [float(v) for v in args.spawn.split(",")] if args.spawn else start.get("xy") or default_spawn(cfg, args.env)
     spawn = [xy[0], xy[1], float(env.get("ground_z", 0.0)) + 0.07]
-    vehicle = PhysicsMultirotor(VEHICLE, ROBOTS[pcfg["vehicle"]], 0, spawn, [0.0, 0.0, 0.0, 1.0], config=mcfg)
+    vehicle = PhysicsMultirotor(VEHICLE, ROBOTS[pcfg["vehicle"]], 0, spawn,
+                               R.from_euler("z", start.get("yaw_deg", 0.0), degrees=True).as_quat().tolist(), config=mcfg)
     report["spawn"] = spawn
 
     sensors, ros = {}, None
     if args.cams:
         W, H = rig["width"], rig["height"]
+        pinhole = rig.get("model") == "pinhole"
+        report["cams"], report["camera_model"] = len(rig["cameras"]), "pinhole" if pinhole else "fisheye"
         UsdGeom.Xform.Define(stage, RIG)
         extrinsics, offsets = {}, {}
         for name, (yaw, pitch) in rig["cameras"].items():
             path = f"{RIG}/{name}"
-            cam = RtxCamera(path, schemas=["OmniLensDistortionOpenCvFisheyeAPI"], attributes={
+            ha = 20.955    # fx = focal / horizontal aperture * width
+            cam = RtxCamera(path, attributes={"focalLength": rig["fx"] * ha / W, "horizontalAperture": ha,
+                                              "verticalAperture": ha * H / W}) if pinhole else \
+                RtxCamera(path, schemas=["OmniLensDistortionOpenCvFisheyeAPI"], attributes={
                 "omni:lensdistortion:model": "opencvFisheye",
                 "omni:lensdistortion:opencvFisheye:fx": float(rig["fx"]),
                 "omni:lensdistortion:opencvFisheye:fy": float(rig["fy"]),
@@ -198,18 +209,25 @@ def main() -> None:
                 **{f"omni:lensdistortion:opencvFisheye:k{i + 1}": float(k) for i, k in enumerate(rig["k"])}})
             UsdGeom.Camera(stage.GetPrimAtPath(path)).GetClippingRangeAttr().Set(Gf.Vec2f(*env.get("clip", [0.1, 5000.0])))
             r_bc = body_to_camera(yaw, pitch)
-            extrinsics[name], offsets[name] = r_bc, np.zeros(3)
+            extrinsics[name], offsets[name] = r_bc, np.array(rig.get("offsets_flu_m", {}).get(name, [0.0, 0.0, 0.0]))
             q = R.from_matrix(r_bc @ CV_TO_USD).as_quat()
             cam.set_local_poses(translations=offsets[name][None], orientations=np.array([[q[3], q[0], q[1], q[2]]]))
             sensors[name] = CameraSensor(cam, resolution=(H, W), annotators=["rgb"])
         if args.ros2:
-            intr = {"width": W, "height": H, "fx": rig["fx"], "fy": rig["fy"], "model": "equidistant", "d": rig["k"]}
+            intr = {"width": W, "height": H, "fx": rig["fx"], "fy": rig["fy"],
+                    "model": "plumb_bob" if pinhole else "equidistant", "d": rig["k"]}
             ros = RosOut(sensors, intr, extrinsics, offsets)
 
     steps = [0]
+    # A translated omega has its own IMU, published at its full rate; otherwise Pegasus' IMU goes out once per frame.
+    sampler, imu_rows = ImuSampler(cfg["imu"], hz) if start else None, []
 
     def on_step(dt: float, context=None) -> None:
         steps[0] += 1
+        if sampler:
+            row = sampler.step(steps[0], vehicle.state.attitude, vehicle.state.linear_velocity)
+            if row is not None:
+                imu_rows.append([steps[0] / hz, *row])
 
     cb = SimulationManager.register_callback(on_step, SimulationEvent.PHYSICS_POST_STEP)
     timeline.play()
@@ -222,9 +240,12 @@ def main() -> None:
     (out / "isaac_ready").write_text(f"{time.time()}\n")     # compose healthcheck reads this
     print("SPIKE_READY", flush=True)
 
+    imu_rows.clear()
     steps0, sim0, wall0 = steps[0], steps[0] / hz, time.time()
     frame_ms, steps_per_frame, readback_ms, publish_ms, z, roll, pitch_ = [], [], [], [], [], [], []
-    gpu_peak = 0.0
+    gpu_peak, n_imu = 0.0, 0
+    goals = Goals(cfg["mission"]) if "mission" in cfg else None      # on ground truth, as TEVV referees it
+    ground = np.array([xy[0], xy[1], float(env.get("ground_z", 0.0))])
     n_frames = int(round(args.duration_s * camera_hz))
     for k in range(n_frames):
         s_before = steps[0]
@@ -238,15 +259,23 @@ def main() -> None:
         f2 = time.perf_counter()
         st = vehicle.state
         t_sim = steps[0] / hz
+        if goals:
+            goals.update(t_sim - sim0, st.position - ground)
         if ros:
-            imu = imu_sensor.state                    # Pegasus' own IMU (FRD), enough for the interop check
-            frd_to_flu = np.array([1.0, -1.0, -1.0])
-            ros.publish_imu([t_sim, *(imu["angular_velocity"] * frd_to_flu), *(imu["linear_acceleration"] * frd_to_flu)])
+            if not sampler:
+                imu = imu_sensor.state                # Pegasus' own IMU (FRD), enough for the interop check
+                frd_to_flu = np.array([1.0, -1.0, -1.0])
+                imu_rows.append([t_sim, *(imu["angular_velocity"] * frd_to_flu),
+                                 *(imu["linear_acceleration"] * frd_to_flu)])
+            for row in imu_rows:
+                ros.publish_imu(row)
+            n_imu += len(imu_rows)
             ros.publish_clock(t_sim)
             ros.publish_pose(t_sim, st.position, st.attitude, st.linear_velocity)
             for name, rgb in images.items():
                 if rgb is not None:
                     ros.publish_image(name, t_sim, rgb)
+        imu_rows.clear()
         f3 = time.perf_counter()
         frame_ms.append(1000 * (f1 - f0))
         readback_ms.append(1000 * (f2 - f1))
@@ -274,17 +303,19 @@ def main() -> None:
         "readback_ms_mean": round(float(np.mean(readback_ms)), 2), "publish_ms_mean": round(float(np.mean(publish_ms)), 2),
         "steps_per_update": {"expected": round(hz / camera_hz, 2), "mean": round(float(np.mean(steps_per_frame)), 2),
                              "min": int(np.min(steps_per_frame)), "max": int(np.max(steps_per_frame))},
-        "gpu_mb_peak": gpu_peak,
+        "gpu_mb_peak": gpu_peak, "imu_hz_published": round(n_imu / sim_s, 1),
         "flight": {"max_z": round(float(z_arr.max()), 2), "airborne_s": round(float(airborne.sum()) / camera_hz, 1),
                    "hover_roll_std_deg": round(float(np.std(np.asarray(roll)[airborne])), 3) if airborne.any() else None,
                    "hover_pitch_std_deg": round(float(np.std(np.asarray(pitch_)[airborne])), 3) if airborne.any() else None},
         "gate": {"rtf_min": 0.08, "update_ms_max": 300, "gpu_mb_max": 12288},
     })
+    if goals:
+        report["mission"] = {"goals": len(goals.points), "reached": len(goals.reached_at), "reached_at_s": goals.reached_at}
     # steps_ok: one update must be one camera period of physics, or rtf and update_ms are not per frame.
     report["gate"]["steps_ok"] = abs(report["steps_per_update"]["mean"] - hz / camera_hz) <= 1.0
     report["gate"]["pass"] = (report["rtf"] >= 0.08 and report["update_ms_mean"] <= 300
                               and (gpu_peak != gpu_peak or gpu_peak <= 12288) and report["gate"]["steps_ok"])
-    path = out / f"spike_{args.env}_{args.autopilot}_c{args.cams}{'_gui' if args.gui else ''}.json"
+    path = out / f"spike_{args.env}_{args.autopilot}_c{args.cams}{'_omega' if start else ''}{'_gui' if args.gui else ''}.json"
     path.write_text(json.dumps(report, indent=2) + "\n")
     print("SPIKE_REPORT " + json.dumps(report), flush=True)
     if ros:

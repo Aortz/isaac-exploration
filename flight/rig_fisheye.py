@@ -73,114 +73,13 @@ from pxr import Gf, UsdGeom  # noqa: E402
 from scipy.spatial.transform import Rotation as R  # noqa: E402
 from scipy.spatial.transform import Slerp  # noqa: E402
 
-from flight.f1_trajectory import CV_TO_USD, body_to_camera_cv  # noqa: E402
+from flight.f1_trajectory import CV_TO_USD  # noqa: E402
+from flight.rig_common import RosOut, body_to_camera  # noqa: E402
 from pipeline.common import cesium_support as cs  # noqa: E402
 from pipeline.common import environments as envs  # noqa: E402
 from pipeline.common.config import BUILD, load_config  # noqa: E402
 
 RIG = "/World/Rig"
-
-
-def body_to_camera(yaw_deg: float, pitch_deg: float) -> np.ndarray:
-    """OpenCV camera axes in the body (FLU) frame: the forward camera pitched down, then yawed."""
-    return R.from_euler("z", yaw_deg, degrees=True).as_matrix() @ body_to_camera_cv(pitch_deg)
-
-
-class RosOut:
-    """Thin rclpy publisher set; every message is stamped with sim time."""
-
-    def __init__(self, cams: dict, intr: dict, extrinsics: dict, offsets: dict):
-        import rclpy
-        from geometry_msgs.msg import TransformStamped
-        from nav_msgs.msg import Odometry
-        from rclpy.qos import DurabilityPolicy, QoSProfile
-        from rosgraph_msgs.msg import Clock
-        from sensor_msgs.msg import CameraInfo, Image, Imu
-        from tf2_msgs.msg import TFMessage
-
-        self.m = {"Clock": Clock, "Imu": Imu, "Image": Image, "CameraInfo": CameraInfo, "Odometry": Odometry,
-                  "TFMessage": TFMessage, "TransformStamped": TransformStamped}
-        rclpy.init()
-        self.rclpy = rclpy
-        self.node = rclpy.create_node("isaac_fisheye_rig")
-        self.clock = self.node.create_publisher(Clock, "/clock", 10)
-        self.imu = self.node.create_publisher(Imu, "/imu/data", 400)
-        self.odom = self.node.create_publisher(Odometry, "/ground_truth/odom", 50)
-        self.tf = self.node.create_publisher(TFMessage, "/tf", 50)
-        static_qos = QoSProfile(depth=1, durability=DurabilityPolicy.TRANSIENT_LOCAL)
-        self.tf_static = self.node.create_publisher(TFMessage, "/tf_static", static_qos)
-        self.img = {c: self.node.create_publisher(Image, f"/{c}/image_raw", 10) for c in cams}
-        self.info = {c: self.node.create_publisher(CameraInfo, f"/{c}/camera_info", 10) for c in cams}
-        self.info_msg = {}
-        for c in cams:
-            ci = CameraInfo()
-            ci.header.frame_id = f"{c}_optical"
-            ci.width, ci.height = intr["width"], intr["height"]
-            ci.distortion_model = intr["model"]
-            ci.d = [float(x) for x in intr["d"]]
-            fx, fy, cx, cy = intr["fx"], intr["fy"], intr["width"] / 2, intr["height"] / 2
-            ci.k = [fx, 0.0, cx, 0.0, fy, cy, 0.0, 0.0, 1.0]
-            ci.r = [1.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0]
-            ci.p = [fx, 0.0, cx, 0.0, 0.0, fy, cy, 0.0, 0.0, 0.0, 1.0, 0.0]
-            self.info_msg[c] = ci
-        tfs = []
-        for c, r_bc in extrinsics.items():
-            tfs.append(self._tf(0.0, "base_link", f"{c}_optical", offsets[c], R.from_matrix(r_bc).as_quat()))
-        self.tf_static.publish(TFMessage(transforms=tfs))
-
-    def _stamp(self, msg, t: float) -> None:
-        sec = int(t)
-        msg.sec, msg.nanosec = sec, int(round((t - sec) * 1e9))
-
-    def _tf(self, t, parent, child, p, q_xyzw):
-        m = self.m["TransformStamped"]()
-        self._stamp(m.header.stamp, t)
-        m.header.frame_id, m.child_frame_id = parent, child
-        m.transform.translation.x, m.transform.translation.y, m.transform.translation.z = (float(v) for v in p)
-        (m.transform.rotation.x, m.transform.rotation.y, m.transform.rotation.z,
-         m.transform.rotation.w) = (float(v) for v in q_xyzw)
-        return m
-
-    def publish_clock(self, t: float) -> None:
-        c = self.m["Clock"]()
-        self._stamp(c.clock, t)
-        self.clock.publish(c)
-
-    def publish_imu(self, row) -> None:
-        msg = self.m["Imu"]()
-        self._stamp(msg.header.stamp, row[0])
-        msg.header.frame_id = "base_link"
-        msg.orientation_covariance[0] = -1.0  # no orientation estimate
-        msg.angular_velocity.x, msg.angular_velocity.y, msg.angular_velocity.z = (float(v) for v in row[1:4])
-        msg.linear_acceleration.x, msg.linear_acceleration.y, msg.linear_acceleration.z = (float(v) for v in row[4:7])
-        self.imu.publish(msg)
-
-    def publish_pose(self, t: float, p, q_xyzw, v) -> None:
-        self.tf.publish(self.m["TFMessage"](transforms=[self._tf(t, "world", "base_link", p, q_xyzw)]))
-        o = self.m["Odometry"]()
-        self._stamp(o.header.stamp, t)
-        o.header.frame_id, o.child_frame_id = "world", "base_link"
-        o.pose.pose.position.x, o.pose.pose.position.y, o.pose.pose.position.z = (float(x) for x in p)
-        (o.pose.pose.orientation.x, o.pose.pose.orientation.y, o.pose.pose.orientation.z,
-         o.pose.pose.orientation.w) = (float(x) for x in q_xyzw)
-        o.twist.twist.linear.x, o.twist.twist.linear.y, o.twist.twist.linear.z = (float(x) for x in v)  # world frame
-        self.odom.publish(o)
-
-    def publish_image(self, cam: str, t: float, rgb: np.ndarray) -> None:
-        msg = self.m["Image"]()
-        self._stamp(msg.header.stamp, t)
-        msg.header.frame_id = f"{cam}_optical"
-        msg.height, msg.width = rgb.shape[:2]
-        msg.encoding, msg.step = "rgb8", rgb.shape[1] * 3
-        msg.data = rgb.tobytes()
-        self.img[cam].publish(msg)
-        info = self.info_msg[cam]
-        info.header.stamp = msg.header.stamp
-        self.info[cam].publish(info)
-
-    def close(self) -> None:
-        self.node.destroy_node()
-        self.rclpy.shutdown()
 
 
 def write_camchain(path: Path, rig: dict, extrinsics: dict, imu_cfg: dict) -> None:

@@ -1,0 +1,100 @@
+# Phase 0 spike stack: Isaac + Pegasus (live_loop.py) with the MnS PX4 image, or ArduPilot SITL on its JSON
+# interface. Same network shape as a generated MnS stack: one bridge network, the sim at a static .10.
+# Driven by run_spike.sh; profiles pick the autopilot (px4 | ardupilot) and the Humble interop listener (ros).
+
+name: isaac-spike
+
+x-isaac-ros-env: &isaac_ros_env
+  ACCEPT_EULA: "Y"
+  PRIVACY_CONSENT: "Y"
+  ROS_DISTRO: jazzy
+  RMW_IMPLEMENTATION: rmw_fastrtps_cpp
+  ROS_DOMAIN_ID: "1"
+  LD_LIBRARY_PATH: /isaac-sim/exts/isaacsim.ros2.core/jazzy/lib
+  PYTHONPATH: /isaac-sim/exts/isaacsim.ros2.core/jazzy/rclpy
+
+services:
+  isaac-sim:
+    image: nvcr.io/nvidia/isaac-sim:6.0.1
+    user: "1234:1234"
+    working_dir: /work
+    entrypoint: ["/isaac-sim/python.sh", "runtime_host/spike/live_loop.py"]
+    command: ${SPIKE_ARGS:?set SPIKE_ARGS}
+    environment: *isaac_ros_env
+    volumes:
+      - ../..:/work
+      # Shader / texture caches persist across runs (cold warm-up was 327 s). Host folders, not named
+      # volumes: these paths don't exist in the image, so docker would create them root-owned for uid 1234.
+      - ../../build/isaac_cache/cache:/isaac-sim/.cache
+      - ../../build/isaac_cache/computecache:/isaac-sim/.nv/ComputeCache
+      - ../../build/isaac_cache/data:/isaac-sim/.local/share/ov/data
+    deploy:
+      resources:
+        reservations:
+          devices: [{driver: nvidia, count: all, capabilities: [gpu]}]
+    healthcheck:
+      test: ["CMD-SHELL", "test -f /work/build/spike/isaac_ready"]
+      interval: 5s
+      timeout: 5s
+      retries: 720
+      start_period: 60s
+    networks:
+      sim: {ipv4_address: 192.168.250.10}
+
+  px4-drone-1:
+    profiles: [px4]
+    image: dhdevspace/auto_mns:px4-airsim-px4-v1.0.0
+    hostname: px4-drone-1
+    # Unchanged MnS PX4 service: PX4 dials PX4_SIM_HOSTNAME:4560, where Pegasus listens.
+    environment:
+      PX4_SIM_HOSTNAME: 192.168.250.10
+      PX4_SIM_MODEL: none_iris
+      PX4_SIMULATOR: none
+      PX4_SYS_AUTOSTART: "10016"
+      MAV_0_BROADCAST: "1"
+      MAV_1_BROADCAST: "1"
+      MAV_2_BROADCAST: "1"
+      MAVLINK_MODE: router
+      MAVLINK_TARGET: 192.168.250.10
+      HOST_NETWORK_MODE: "false"
+      PX4_INSTANCE: "0"
+    command: ["/bin/bash", "-lc", "cd /px4_workspace/PX4-Autopilot && exec ./Scripts/run_airsim_sitl.sh 0"]
+    depends_on:
+      isaac-sim: {condition: service_healthy}
+    networks: [sim]
+
+  ardupilot-drone-1:
+    profiles: [ardupilot]
+    image: dhdevspace/auto_mns:ardupilot-v1.0.0
+    hostname: ardupilot-drone-1
+    # The MnS image hard-codes `-M airsim-copter` (run_ardupilot_sitl.sh); the plan adds ARDUPILOT_SIM_MODEL.
+    # Until then the spike runs arducopter on the JSON interface directly. Home = Pegasus' default origin.
+    entrypoint: ["/bin/bash", "-lc"]
+    command:
+      - >-
+        mkdir -p /tmp/sitl && cd /tmp/sitl &&
+        exec /ardupilot_workspace/ardupilot/build/sitl/bin/arducopter --model JSON:192.168.250.10 --speedup 1 -I0
+        --home 38.736832,-9.137977,90,0
+        --defaults /ardupilot_workspace/ardupilot/Tools/autotest/default_params/copter.parm
+    depends_on:
+      isaac-sim: {condition: service_healthy}
+    networks:
+      sim: {ipv4_address: 192.168.250.20}
+
+  ros-listener:
+    profiles: [ros]
+    image: ghcr.io/dinohub/ros:humble
+    environment:
+      ROS_DOMAIN_ID: "1"
+      RMW_IMPLEMENTATION: rmw_fastrtps_cpp
+    volumes:
+      - ./interop_check.sh:/interop_check.sh:ro
+      - ../../build/spike:/out
+    entrypoint: ["/bin/bash", "/interop_check.sh"]
+    networks: [sim]
+
+networks:
+  sim:
+    driver: bridge
+    ipam:
+      config: [{subnet: 192.168.250.0/24}]

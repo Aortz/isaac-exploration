@@ -1,0 +1,9 @@
+# Overlay for watching a spike case in the Isaac window on this host's X display:
+#   xhost +local:   (once per login; lets local containers draw on the display)
+#   GUI=1 runtime_host/spike/run_spike.sh ...
+services:
+  isaac-sim:
+    environment:
+      DISPLAY: ${DISPLAY:?set DISPLAY}
+    volumes:
+      - /tmp/.X11-unix:/tmp/.X11-unix:rw
